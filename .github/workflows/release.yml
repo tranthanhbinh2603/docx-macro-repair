@@ -1,0 +1,239 @@
+name: Build EXE và phát hành
+
+# Mỗi lần push lên main: build lại EXE, cập nhật release của version hiện tại
+# (APP_VERSION trong docx_macro_repair.py) và luôn đánh dấu là "Latest".
+# Link tải cố định, luôn trỏ bản mới nhất:
+#   https://github.com/<owner>/<repo>/releases/latest/download/Docx-Macro-Repair.exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXE_NAME: Docx-Macro-Repair.exe
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Đọc APP_VERSION từ source
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path docx_macro_repair.py -Pattern '^APP_VERSION\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'Không tìm thấy APP_VERSION trong docx_macro_repair.py' }
+          $v = $m.Matches[0].Groups[1].Value
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "APP_VERSION không hợp lệ: $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "APP_VERSION = $v"
+
+      - name: Cài Nuitka
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "nuitka>=4.0" zstandard
+
+      - name: Smoke test trên source (dựng file docm-đổi-đuôi giả rồi sửa lại)
+        shell: python
+        run: |
+          import os, shutil, subprocess, sys, tempfile, zipfile
+
+          for _s in (sys.stdout, sys.stderr):
+              try:
+                  _s.reconfigure(encoding="utf-8", errors="replace")
+              except Exception:
+                  pass
+
+          CT_DOCM = "application/vnd.ms-word.document.macroEnabled.main+xml"
+          CT_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+          NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+          NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+          PARTS = {
+              "[Content_Types].xml": (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Types xmlns="{NS_CT}">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/>'
+                  f'<Override PartName="/word/document.xml" ContentType="{CT_DOCM}"/>'
+                  '<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>'
+                  '</Types>'
+              ),
+              "_rels/.rels": (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Relationships xmlns="{NS_REL}">'
+                  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                  '</Relationships>'
+              ),
+              "word/document.xml": (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                  '<w:body><w:p><w:r><w:t>smoke test</w:t></w:r></w:p></w:body></w:document>'
+              ),
+              "word/_rels/document.xml.rels": (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Relationships xmlns="{NS_REL}">'
+                  '<Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>'
+                  '</Relationships>'
+              ),
+              "word/vbaProject.bin": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1fake-vba",
+          }
+
+          def make_pkg(path):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                  for name, data in PARTS.items():
+                      z.writestr(name, data)
+
+          work = tempfile.mkdtemp(prefix="docr-smoke-")
+          try:
+              src = os.path.join(work, "thư  mục  có  dấu")
+              docx_path = os.path.join(src, "01  docm  đổi  đuôi.docx")
+              docm_path = os.path.join(src, "02  thật.docm")
+              make_pkg(docx_path)
+              make_pkg(docm_path)
+
+              cp = subprocess.run([sys.executable, "docx_macro_repair.py", src],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace")
+              print(cp.stdout)
+              if cp.stderr.strip():
+                  print(cp.stderr, file=sys.stderr)
+              assert cp.returncode == 0, f"exit code {cp.returncode}"
+
+              out_docx = os.path.join(src, "01  docm  đổi  đuôi.docx")
+              out_docm = os.path.join(src, "02  thật.docx")
+              assert os.path.isfile(out_docx), "file .docx bị đổi tên ngoài ý muốn"
+              assert os.path.isfile(out_docm), "không tạo ra .docx từ .docm"
+              assert not os.path.exists(docm_path), "file .docm gốc chưa bị xoá"
+
+              for p in (out_docx, out_docm):
+                  with zipfile.ZipFile(p) as z:
+                      names = [n.lower() for n in z.namelist()]
+                      assert "word/document.xml" in names, p
+                      assert not any(n.startswith(("word/vbaproject", "customui/")) for n in names), p
+                      ct = z.read("[Content_Types].xml").decode("utf-8")
+                      assert CT_DOCX in ct and CT_DOCM not in ct, p
+
+              # lần 2: idempotent, không ghi gì
+              before = {p: (os.path.getmtime(p), os.path.getsize(p))
+                        for p in (out_docx, out_docm)}
+              cp2 = subprocess.run([sys.executable, "docx_macro_repair.py", src],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace")
+              assert cp2.returncode == 0
+              after = {p: (os.path.getmtime(p), os.path.getsize(p))
+                       for p in (out_docx, out_docm)}
+              assert before == after, "chạy lần 2 đã ghi lại file (phải idempotent)"
+              print("SMOKE TEST OK")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+
+      - name: Build EXE (Nuitka onefile)
+        shell: pwsh
+        run: |
+          python -m nuitka `
+            --standalone `
+            --onefile `
+            --zig `
+            --enable-plugin=tk-inter `
+            --windows-console-mode=attach `
+            --windows-icon-from-ico=assets/app.ico `
+            --windows-company-name=BINH `
+            --windows-product-name="Docx Macro Repair" `
+            --windows-file-version=${{ steps.ver.outputs.version }}.0 `
+            --windows-product-version=${{ steps.ver.outputs.version }}.0 `
+            --windows-file-description="Docx Macro Repair - docm/doc to docx converter" `
+            --include-windows-runtime-dlls=no `
+            --assume-yes-for-downloads `
+            --output-filename="${{ env.EXE_NAME }}" `
+            --output-dir=build `
+            docx_macro_repair.py
+          if ($LASTEXITCODE -ne 0) { throw "Nuitka build thất bại" }
+
+      - name: Kiểm tra EXE
+        shell: pwsh
+        run: |
+          $exe = Join-Path 'build' $env:EXE_NAME
+          if (-not (Test-Path $exe)) { throw "Không thấy $exe" }
+          $f = Get-Item $exe
+          if ($f.Length -lt 5MB) { throw "EXE quá nhỏ: $($f.Length) B" }
+          $vi = $f.VersionInfo
+          Write-Host "size    = $($f.Length) B"
+          Write-Host "version = $($vi.FileVersion)"
+          Write-Host "sha256  = $((Get-FileHash $exe -Algorithm SHA256).Hash)"
+          if ($vi.FileVersion -notlike "${{ steps.ver.outputs.version }}*") {
+            throw "FileVersion không khớp APP_VERSION"
+          }
+          # subsystem 2 = GUI (không hiện cửa sổ console đen)
+          $fs = [System.IO.File]::OpenRead($exe)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            $fs.Position = $peOff + 0x5C
+            $sub = $br.ReadUInt16()
+            Write-Host "subsystem = $sub"
+            if ($sub -ne 2) { throw "Subsystem phải là 2 (GUI), nhận $sub" }
+          } finally { $fs.Dispose() }
+
+      - name: Xoá release cũ của cùng version (để release luôn khớp commit mới nhất)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v${{ steps.ver.outputs.version }}"
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Đã xoá release/tag cũ: $tag" }
+          else { Write-Host "Chưa có release $tag — tạo mới" }
+          exit 0
+
+      - name: Tạo release "Latest" + đính EXE
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: "Docx Macro Repair v${{ steps.ver.outputs.version }}"
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: build/${{ env.EXE_NAME }}
+          body: |
+            ## Docx Macro Repair v${{ steps.ver.outputs.version }}
+
+            Tải file bên dưới: **`Docx-Macro-Repair.exe`** — chạy trực tiếp, không cần cài Python.
+
+            Link tải cố định (luôn là bản mới nhất):
+            ```
+            https://github.com/${{ github.repository }}/releases/latest/download/Docx-Macro-Repair.exe
+            ```
+
+            ### Làm gì
+            - `.docx` bị đổi đuôi từ `.docm` mà chưa gỡ sạch → dựng lại thành `.docx` sạch, ghi đè tại chỗ
+            - `.docm` → `.docx` (xoá file `.docm` gốc)
+            - `.doc` nhị phân → convert qua Word (macro bị disable tuyệt đối); `.doc` thực chất là OOXML → dựng lại
+            - `.rtf`, `.dotx`, `.dotm`, `.pdf`, `.xlsx`… → bỏ qua
+
+            Chỉ `word/document.xml` được giữ nguyên byte-for-byte: text, bảng, style, ảnh, header/footer không đổi.
+
+            ### Build
+            - commit `${{ github.sha }}`
+            - Python 3.14 · Nuitka onefile · zig · Windows x64
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

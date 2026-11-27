@@ -1,0 +1,71 @@
+# ============================================================
+#  Docx Macro Repair — .gitignore
+#  Nguyên tắc: chỉ commit source + workflow + README + icon.
+#  Mọi thứ là file văn phòng, binary, build, hay tài liệu test
+#  đều bị chặn — đặc biệt file .docx/.docm nhiễm macro.
+# ============================================================
+
+# --- output build (Nuitka) ----------------------------------
+build/
+dist/
+*.exe
+*.onefile-build/
+*.dist/
+*.build/
+*.pdb
+nuitka-crash-report.xml
+
+# --- python --------------------------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- script dev dùng riêng, không thuộc repo ------------------
+build.bat
+make_icon.py
+
+# --- tài liệu mẫu / test — KHÔNG BAO GIỜ COMMIT --------------
+# (chứa macro và payload thật; repo release chỉ chứa code)
+*.doc
+*.docm
+*.dotx
+*.dotm
+*.docx
+*.rtf
+*.pdf
+*.xlsx
+*.xlsm
+*.pptx
+*.bin
+*.zip
+recovered_text.txt
+fix_docx.ps1
+bkp/
+backup/
+_quarantine_docx/
+
+# --- thư mục test tạm ---------------------------------------
+_v*/
+_w*/
+_t*/
+tmp/
+temp/
+
+# --- editor / OS --------------------------------------------
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+
+# --- giữ lại (không bị chặn bởi luật trên) -------------------
+!assets/app.ico
+!README.md
