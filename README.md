@@ -1,5 +1,7 @@
 # Docx Macro Repair
 
+## Đây là 1 sản phẩm của AI, nên sẽ không tránh khỏi sai sót. 
+
 Công cụ Windows sửa và chuyển file Word về `.docx` sạch — dùng cho thư mục văn bản bị nhiễm
 macro (docm đổi đuôi thành docx, hoặc tải về từ email) khiến Word báo
 *"The file cannot be opened because there are problems with the contents"*.
